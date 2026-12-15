@@ -18,6 +18,32 @@ impl Value {
         }
     }
 
+    /// Takes one field out of an object.
+    pub fn take(self, key: &str) -> Option<Value> {
+        match self {
+            Value::Map(pairs) => pairs.into_iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    /// The value written back as JSON, for echoing an id.
+    pub fn to_json(&self) -> String {
+        match self {
+            Value::Text(s) => quote(s),
+            Value::Number(n) if n.fract() == 0.0 => format!("{}", *n as i64),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => "null".into(),
+        }
+    }
+
+    pub fn list(&self) -> &[Value] {
+        match self {
+            Value::List(items) => items,
+            _ => &[],
+        }
+    }
+
     pub fn str(&self) -> Option<&str> {
         match self {
             Value::Text(s) => Some(s),
@@ -36,6 +62,27 @@ impl Value {
             Value::Map(pairs) => pairs.iter().map(|(k, v)| format!("{k}: {}", v.plain())).collect::<Vec<_>>().join("\n"),
         }
     }
+}
+
+/// A string as JSON, quotes included.
+pub fn quote(text: &str) -> String {
+    format!("\"{}\"", escape(text))
+}
+
+pub fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 pub fn parse(text: &str) -> Option<Value> {

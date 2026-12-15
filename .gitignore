@@ -3,3 +3,5 @@ runs/
 *.exe
 *.log
 workspace/
+chats/
+app-config.json

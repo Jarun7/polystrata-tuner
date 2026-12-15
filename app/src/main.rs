@@ -4,6 +4,8 @@
 mod agent;
 mod chat;
 mod json;
+mod md;
+mod store;
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -119,6 +121,13 @@ struct App {
     think_longer: bool,
     agent_mode: bool,
     agent: Arc<Mutex<agent::Session>>,
+    hermes: Arc<agent::Slot>,
+    /// the saved chat on screen (None until it has something to save)
+    chat_id: Option<String>,
+    title: String,
+    chats: Vec<store::Saved>,
+    renaming: Option<(String, String)>,
+    was_busy: bool,
 }
 
 impl App {
@@ -142,6 +151,12 @@ impl App {
             think_longer: false,
             agent_mode: false,
             agent: Arc::default(),
+            hermes: Arc::default(),
+            chat_id: None,
+            title: String::new(),
+            chats: store::list(&chats_dir()),
+            renaming: None,
+            was_busy: false,
         }
     }
 
@@ -181,6 +196,109 @@ impl App {
         self.reply.is_some() || self.agent.lock().unwrap().busy
     }
 
+    fn items(&self) -> Vec<agent::Item> {
+        if self.agent_mode {
+            self.agent.lock().unwrap().items.clone()
+        } else {
+            self.history
+                .iter()
+                .map(|t| if t.user { agent::Item::User(t.text.clone()) } else { agent::Item::Answer(t.text.clone()) })
+                .collect()
+        }
+    }
+
+    /// Writes the chat on screen to disk (nothing is written for an empty one).
+    fn save(&mut self) {
+        let items = self.items();
+        let Some(first) = items.iter().find_map(|i| match i {
+            agent::Item::User(text) => Some(text.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let id = self.chat_id.get_or_insert_with(|| store::now().to_string()).clone();
+        if self.title.is_empty() {
+            self.title = store::title_from(&first);
+        }
+        let chat = store::Saved {
+            id,
+            title: self.title.clone(),
+            agent: self.agent_mode,
+            updated: store::now(),
+            hermes_session: self.agent.lock().unwrap().id.clone(),
+            items,
+        };
+        if let Err(e) = store::save(&chats_dir(), &chat) {
+            self.message = format!("Could not save this chat: {e}");
+        }
+        self.chats = store::list(&chats_dir());
+    }
+
+    fn clear_chat(&mut self) {
+        self.history.clear();
+        *self.agent.lock().unwrap() = agent::Session::default();
+        self.chat_id = None;
+        self.title.clear();
+        self.message.clear();
+    }
+
+    fn new_chat(&mut self, agent_mode: bool) {
+        self.save();
+        self.clear_chat();
+        self.agent_mode = agent_mode;
+    }
+
+    fn open_chat(&mut self, id: &str) {
+        self.save();
+        let Some(chat) = store::load(&chats_dir(), id) else {
+            self.message = "That chat could not be read.".into();
+            self.chats = store::list(&chats_dir());
+            return;
+        };
+        self.clear_chat();
+        self.agent_mode = chat.agent;
+        if chat.agent {
+            let mut session = self.agent.lock().unwrap();
+            session.items = chat.items;
+            session.id = chat.hermes_session;
+        } else {
+            self.history = chat
+                .items
+                .into_iter()
+                .filter_map(|i| match i {
+                    agent::Item::User(text) => Some(chat::Turn { user: true, text }),
+                    agent::Item::Answer(text) => Some(chat::Turn { user: false, text }),
+                    _ => None,
+                })
+                .collect();
+        }
+        self.chat_id = Some(chat.id);
+        self.title = chat.title;
+    }
+
+    fn rename(&mut self, id: &str, title: &str) {
+        let title = title.trim();
+        if title.is_empty() {
+            return;
+        }
+        if self.chat_id.as_deref() == Some(id) {
+            self.title = title.to_string();
+            self.save();
+        } else if let Some(mut chat) = store::load(&chats_dir(), id) {
+            chat.title = title.to_string();
+            let _ = store::save(&chats_dir(), &chat);
+            self.chats = store::list(&chats_dir());
+        }
+    }
+
+    fn delete(&mut self, id: &str) {
+        store::delete(&chats_dir(), id);
+        if self.chat_id.as_deref() == Some(id) {
+            self.clear_chat();
+        }
+        self.chats = store::list(&chats_dir());
+    }
+
     fn send_to_agent(&mut self, ctx: &egui::Context) {
         let text = self.input.trim().to_string();
         if text.is_empty() || self.busy() || !self.ready.load(Ordering::Relaxed) {
@@ -190,21 +308,18 @@ impl App {
             self.message = "Hermes Agent is not installed. Run install.bat first.".into();
             return;
         };
-        let effort = if self.think_longer { "xhigh" } else { "low" };
         let ctx = ctx.clone();
-        let sent = agent::send(
+        agent::send(
+            &self.hermes,
             &exe,
             &app_dir().join("workspace"),
             &app_dir().join("hermes.log"),
             self.agent.clone(),
             text,
-            effort,
             move || ctx.request_repaint(),
         );
-        match sent {
-            Ok(()) => self.input.clear(),
-            Err(e) => self.message = format!("Could not start Hermes: {e}"),
-        }
+        self.input.clear();
+        self.save();
     }
 
     fn send(&mut self, ctx: &egui::Context) {
@@ -221,6 +336,7 @@ impl App {
         let effort = if self.think_longer { "xhigh" } else { "low" };
         let ctx = ctx.clone();
         self.reply = Some(chat::send(PORT, &self.history, effort, self.cancel.clone(), move || ctx.request_repaint()));
+        self.save();
     }
 
     /// Moves a finished answer into the conversation.
@@ -246,13 +362,19 @@ impl App {
     }
 }
 
+fn chats_dir() -> PathBuf {
+    app_dir().join("chats")
+}
+
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(99, 102, 241);
 const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(17, 18, 23);
+const SIDEBAR: egui::Color32 = egui::Color32::from_rgb(13, 14, 18);
 const SURFACE: egui::Color32 = egui::Color32::from_rgb(27, 29, 36);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(140, 144, 160);
 const GOOD: egui::Color32 = egui::Color32::from_rgb(52, 211, 153);
 const BUSY: egui::Color32 = egui::Color32::from_rgb(251, 191, 36);
 const BAD: egui::Color32 = egui::Color32::from_rgb(248, 113, 113);
+const TEXT: egui::Color32 = egui::Color32::from_rgb(236, 237, 242);
 
 fn theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
@@ -260,7 +382,7 @@ fn theme(ctx: &egui::Context) {
     visuals.window_fill = SURFACE;
     visuals.extreme_bg_color = SURFACE;
     visuals.selection.bg_fill = ACCENT.gamma_multiply(0.6);
-    visuals.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT);
     let rounding = egui::Rounding::same(8.0);
     for widget in [
         &mut visuals.widgets.noninteractive,
@@ -273,7 +395,7 @@ fn theme(ctx: &egui::Context) {
     visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(36, 39, 49);
     visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(36, 39, 49);
     visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(52, 56, 70);
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
@@ -290,9 +412,9 @@ fn theme(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-/// One message: yours on the right in the accent colour, the model's on the left.
+/// A plain message: yours on the right in the accent colour (or a short status line).
 fn bubble(ui: &mut egui::Ui, user: bool, text: &str, color: egui::Color32) {
-    let widest = ui.available_width() * if user { 0.8 } else { 0.94 } - 28.0;
+    let widest = ui.available_width() * 0.8 - 28.0;
     let font = egui::TextStyle::Body.resolve(ui.style());
     let width = ui.fonts(|f| f.layout(text.to_owned(), font, color, widest).size().x);
     let frame = egui::Frame::none()
@@ -306,6 +428,19 @@ fn bubble(ui: &mut egui::Ui, user: bool, text: &str, color: egui::Color32) {
                 ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap().selectable(true));
             });
         });
+    });
+    ui.add_space(4.0);
+}
+
+/// The model's reply, with Markdown drawn and a Copy button once it is finished.
+fn reply_bubble(ui: &mut egui::Ui, text: &str, finished: bool) {
+    let inner = (ui.available_width() - 30.0).max(120.0);
+    egui::Frame::none().fill(SURFACE).rounding(14.0).inner_margin(egui::Margin::symmetric(14.0, 10.0)).show(ui, |ui| {
+        ui.set_width(inner);
+        md::render(ui, text, TEXT);
+        if finished && ui.small_button("Copy").clicked() {
+            ui.ctx().copy_text(text.to_string());
+        }
     });
     ui.add_space(4.0);
 }
@@ -337,6 +472,45 @@ fn tool_card(ui: &mut egui::Ui, index: usize, name: &str, input: &str, output: &
     ui.add_space(4.0);
 }
 
+/// Hermes waiting for your decision. Returns the option clicked.
+fn approval_card(ui: &mut egui::Ui, title: &str, command: &str, options: &[(String, String)], choice: &Option<String>) -> Option<String> {
+    let mut clicked = None;
+    egui::Frame::none()
+        .fill(egui::Color32::from_rgb(40, 33, 14))
+        .stroke(egui::Stroke::new(1.0_f32, BUSY))
+        .rounding(10.0)
+        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new("Hermes needs your permission").strong().color(BUSY));
+            ui.label(egui::RichText::new(title).color(TEXT));
+            if !command.is_empty() {
+                ui.add(egui::Label::new(egui::RichText::new(command).monospace().color(CODE)).wrap().selectable(true));
+            }
+            match choice {
+                Some(choice) => {
+                    ui.label(egui::RichText::new(format!("You chose: {choice}")).small().color(MUTED));
+                }
+                None => {
+                    ui.horizontal_wrapped(|ui| {
+                        for (id, name) in options {
+                            let deny = id.starts_with("deny");
+                            let label = egui::RichText::new(name).color(if deny { TEXT } else { egui::Color32::WHITE });
+                            let button = egui::Button::new(label).fill(if deny { egui::Color32::from_rgb(70, 40, 44) } else { egui::Color32::from_rgb(30, 110, 80) });
+                            if ui.add(button).clicked() {
+                                clicked = Some(id.clone());
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    ui.add_space(4.0);
+    clicked
+}
+
+const CODE: egui::Color32 = egui::Color32::from_rgb(251, 207, 232);
+
 /// Windows' own font as a fallback, so symbols such as the rupee sign show.
 fn add_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -348,6 +522,18 @@ fn add_fonts(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
+}
+
+fn short(text: &str, most: usize) -> String {
+    let mut out: String = text.chars().take(most).collect();
+    if text.chars().count() > most {
+        out.push_str("...");
+    }
+    out
+}
+
+fn thousands(n: u64) -> String {
+    if n >= 1000 { format!("{}K", n / 1000) } else { n.to_string() }
 }
 
 impl eframe::App for App {
@@ -368,12 +554,82 @@ impl eframe::App for App {
         };
 
         self.collect();
+        let busy = self.busy();
+        if self.was_busy && !busy {
+            self.save();
+        }
+        self.was_busy = busy;
+
         let button = |ui: &mut egui::Ui, enabled: bool, text: &str| ui.add_enabled(enabled, egui::Button::new(text)).clicked();
         let primary = |ui: &mut egui::Ui, enabled: bool, text: &str| {
             let label = egui::RichText::new(text).color(egui::Color32::WHITE).strong();
             ui.add_enabled(enabled, egui::Button::new(label).fill(ACCENT).min_size(egui::vec2(96.0, 30.0))).clicked()
         };
         let bar = egui::Frame::none().fill(BACKGROUND).inner_margin(egui::Margin::symmetric(16.0, 12.0));
+
+        // saved chats
+        let mut open = None;
+        let mut remove = None;
+        let mut rename_to = None;
+        let side = egui::Frame::none().fill(SIDEBAR).inner_margin(egui::Margin::symmetric(10.0, 12.0));
+        egui::SidePanel::left("chats").frame(side).exact_width(200.0).resizable(false).show(ctx, |ui| {
+            if ui.add_enabled(!busy, egui::Button::new("+  New chat").min_size(egui::vec2(ui.available_width(), 30.0))).clicked() {
+                let mode = self.agent_mode;
+                self.new_chat(mode);
+            }
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if self.chats.is_empty() {
+                    ui.label(egui::RichText::new("Your chats are saved here.").small().color(MUTED));
+                }
+                for chat in &self.chats {
+                    if let Some((id, text)) = &mut self.renaming {
+                        if *id == chat.id {
+                            let field = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
+                            field.request_focus();
+                            if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                rename_to = Some((id.clone(), text.clone()));
+                            } else if field.lost_focus() {
+                                rename_to = Some((id.clone(), String::new()));
+                            }
+                            continue;
+                        }
+                    }
+                    let current = self.chat_id.as_deref() == Some(chat.id.as_str());
+                    let label = format!("{}{}", if chat.agent { "\u{2699} " } else { "" }, short(&chat.title, 24));
+                    let row = ui.add_enabled(
+                        !busy,
+                        egui::SelectableLabel::new(current, label),
+                    );
+                    if row.clicked() && !current {
+                        open = Some(chat.id.clone());
+                    }
+                    row.context_menu(|ui| {
+                        if ui.button("Rename").clicked() {
+                            self.renaming = Some((chat.id.clone(), chat.title.clone()));
+                            ui.close_menu();
+                        }
+                        ui.menu_button("Delete", |ui| {
+                            if ui.button("Yes, delete this chat").clicked() {
+                                remove = Some(chat.id.clone());
+                                ui.close_menu();
+                            }
+                        });
+                    });
+                }
+            });
+        });
+        if let Some((id, title)) = rename_to {
+            self.renaming = None;
+            self.rename(&id, &title);
+        }
+        if let Some(id) = open {
+            self.open_chat(&id);
+        }
+        if let Some(id) = remove {
+            self.delete(&id);
+        }
 
         egui::TopBottomPanel::top("controls").frame(bar).show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -396,25 +652,22 @@ impl eframe::App for App {
                 if button(ui, ready, "Speed monitor") {
                     let _ = Command::new("explorer").arg(format!("http://127.0.0.1:{PORT}/")).spawn();
                 }
-                let has_talk = if self.agent_mode { !self.agent.lock().unwrap().items.is_empty() } else { !self.history.is_empty() };
-                if button(ui, has_talk && !self.busy(), "New chat") {
-                    if self.agent_mode {
-                        *self.agent.lock().unwrap() = agent::Session::default();
-                    } else {
-                        self.history.clear();
-                    }
-                    self.message.clear();
-                }
             });
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.agent_mode, false, "Simple chat");
-                ui.selectable_value(&mut self.agent_mode, true, "Hermes Agent");
-                let other_busy = if self.agent_mode { self.reply.is_some() } else { self.agent.lock().unwrap().busy };
-                if other_busy {
-                    ui.label(egui::RichText::new("The model is busy in the other mode").small().color(MUTED));
+                let mut mode = self.agent_mode;
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.selectable_value(&mut mode, false, "Simple chat");
+                    ui.selectable_value(&mut mode, true, "Hermes Agent");
+                });
+                if mode != self.agent_mode {
+                    // a chat belongs to one mode, so switching starts a fresh one
+                    self.new_chat(mode);
                 }
                 if self.agent_mode {
-                    ui.label(egui::RichText::new("Can run commands and edit files on this PC").small().color(BUSY));
+                    ui.label(egui::RichText::new("Can run commands and edit files. It asks before risky ones.").small().color(BUSY));
+                    if let Some((used, size)) = self.agent.lock().unwrap().context.filter(|(_, size)| *size > 0) {
+                        ui.label(egui::RichText::new(format!("context {} / {}", thousands(used), thousands(size))).small().color(MUTED));
+                    }
                 }
             });
             if self.agent_mode {
@@ -439,11 +692,13 @@ impl eframe::App for App {
             );
             let enter = field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.think_longer, "Think longer");
+                if !self.agent_mode {
+                    ui.checkbox(&mut self.think_longer, "Think longer");
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.busy() {
+                    if busy {
                         if primary(ui, true, "Stop") {
-                            agent::stop(&self.agent);
+                            agent::stop(&self.hermes, &self.agent);
                             self.cancel.store(true, Ordering::Relaxed);
                         }
                     } else if primary(ui, ready, "Send") || enter {
@@ -455,9 +710,9 @@ impl eframe::App for App {
         });
 
         let body = egui::Frame::none().fill(BACKGROUND).inner_margin(egui::Margin::symmetric(16.0, 4.0));
+        let mut decision = None;
         egui::CentralPanel::default().frame(body).show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
-                let text_color = egui::Color32::from_rgb(236, 237, 242);
                 if self.agent_mode {
                     let session = self.agent.lock().unwrap();
                     if session.items.is_empty() {
@@ -468,16 +723,22 @@ impl eframe::App for App {
                             ui.label(egui::RichText::new(note).color(MUTED));
                         });
                     }
+                    let last = session.items.len().saturating_sub(1);
                     for (index, item) in session.items.iter().enumerate() {
                         match item {
-                            agent::Item::User(text) => bubble(ui, true, text, text_color),
-                            agent::Item::Answer(text) => bubble(ui, false, text, text_color),
-                            agent::Item::Tool { name, input, output, done, failed } => {
+                            agent::Item::User(text) => bubble(ui, true, text, TEXT),
+                            agent::Item::Answer(text) => reply_bubble(ui, text, !(session.busy && index == last)),
+                            agent::Item::Tool { name, input, output, done, failed, .. } => {
                                 tool_card(ui, index, name, input, output, *done, *failed)
+                            }
+                            agent::Item::Approval { title, command, options, choice, .. } => {
+                                if let Some(id) = approval_card(ui, title, command, options, choice) {
+                                    decision = Some((index, id));
+                                }
                             }
                         }
                     }
-                    if session.busy && !matches!(session.items.last(), Some(agent::Item::Answer(_))) {
+                    if session.busy && !session.waiting_for_you() && !matches!(session.items.last(), Some(agent::Item::Answer(_))) {
                         bubble(ui, false, "Working...", MUTED);
                     }
                 } else {
@@ -489,12 +750,16 @@ impl eframe::App for App {
                         });
                     }
                     for turn in &self.history {
-                        bubble(ui, turn.user, &turn.text, egui::Color32::from_rgb(236, 237, 242));
+                        if turn.user {
+                            bubble(ui, true, &turn.text, TEXT);
+                        } else {
+                            reply_bubble(ui, &turn.text, true);
+                        }
                     }
                     if let Some(reply) = &self.reply {
                         let r = reply.lock().unwrap();
                         if !r.text.is_empty() {
-                            bubble(ui, false, &r.text, egui::Color32::from_rgb(236, 237, 242));
+                            reply_bubble(ui, &r.text, false);
                         } else {
                             bubble(ui, false, if r.thinking { "Thinking..." } else { "Reading your message..." }, MUTED);
                         }
@@ -502,17 +767,22 @@ impl eframe::App for App {
                 }
             });
         });
+        if let Some((index, id)) = decision {
+            agent::answer(&self.hermes, &self.agent, index, &id);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        agent::stop(&self.agent);
+        agent::stop(&self.hermes, &self.agent);
+        self.save();
+        agent::shutdown(&self.hermes);
         self.stop();
     }
 }
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([620.0, 640.0]).with_min_inner_size([420.0, 360.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([860.0, 660.0]).with_min_inner_size([640.0, 380.0]),
         ..Default::default()
     };
     eframe::run_native("Local AI", options, Box::new(|cc| {
