@@ -1,0 +1,12 @@
+[package]
+name = "local-ai"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.29"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
